@@ -93,6 +93,9 @@ scheduler_events = {
         # which a wrong DN can be cancelled before Shopify is ever told.
         # No-ops entirely while no store has enable_fulfillment set.
         "shopify_integration.utils.scheduler.fulfil_submitted_delivery_notes",
+        # Safety net for a missed orders/paid webhook: ask Shopify about every
+        # Sales Order still on the partial terms and record any balance paid.
+        "shopify_integration.utils.balance_payment.reconcile_partial_payments",
     ],
     "daily": [
         # Delete Shopify Logs older than `shopify_log_retention_days` days.

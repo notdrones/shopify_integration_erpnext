@@ -498,3 +498,193 @@ class VerifyAgainstGateway(unittest.TestCase):
         self.assertEqual(seen["provider"], "%payu%")
         self.assertEqual(seen["day"], "2026-11-14")
         self.assertEqual(seen["amount"], 13599.2)
+
+
+class ApplyPaidTermsPermissions(unittest.TestCase):
+    """ERPNext v15's get_payment_terms() refuses unless frappe.session.user is
+    privileged (account_perm_check), whatever flags are set.  Seen live on #8145:
+    PermissionError 'Not permitted' left the terms unswitched."""
+
+    def setUp(self):
+        frappe_stub.reset()
+        self.seen_user = []
+        seen = self.seen_user
+
+        def fake_terms(template, posting_date=None, grand_total=None,
+                       base_grand_total=None, **k):
+            seen.append(frappe.session.user)
+            if frappe.session.user not in ("Administrator",):
+                raise frappe.PermissionError("Not permitted")
+            return [{"payment_term": "Immediate", "invoice_portion": 100,
+                     "payment_amount": grand_total,
+                     "base_payment_amount": base_grand_total,
+                     "due_date": posting_date}]
+
+        mod = types.ModuleType("erpnext.controllers.accounts_controller")
+        mod.get_payment_terms = fake_terms
+        for n in ("erpnext", "erpnext.controllers"):
+            sys.modules.setdefault(n, types.ModuleType(n))
+        sys.modules["erpnext.controllers.accounts_controller"] = mod
+        self.addCleanup(sys.modules.pop,
+                        "erpnext.controllers.accounts_controller", None)
+        frappe_stub.set_doc("Sales Order", "SO-0001",
+                            {"payment_terms_template": "Partial Terms"})
+        self._user = frappe.session.user
+        self.addCleanup(setattr, frappe.session, "user", self._user)
+
+    def test_runs_as_administrator_when_session_user_is_ordinary(self):
+        frappe.session.user = "staff@example.com"
+        self.assertTrue(bp.apply_paid_terms(FakeSO(advance_paid=1000.0), _settings()))
+        self.assertEqual(self.seen_user, ["Administrator"])
+
+    def test_runs_as_administrator_when_guest_webhook_context(self):
+        frappe.session.user = "Guest"
+        self.assertTrue(bp.apply_paid_terms(FakeSO(advance_paid=1000.0), _settings()))
+
+    def test_session_user_is_restored_afterwards(self):
+        frappe.session.user = "staff@example.com"
+        bp.apply_paid_terms(FakeSO(advance_paid=1000.0), _settings())
+        self.assertEqual(frappe.session.user, "staff@example.com")
+
+    def test_session_user_is_restored_even_if_terms_lookup_fails(self):
+        frappe.session.user = "staff@example.com"
+        sys.modules["erpnext.controllers.accounts_controller"].get_payment_terms = (
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+        with self.assertRaises(RuntimeError):
+            bp.apply_paid_terms(FakeSO(advance_paid=1000.0), _settings())
+        self.assertEqual(frappe.session.user, "staff@example.com")
+
+
+class ReconcileStore(unittest.TestCase):
+    """Webhooks can be missed (seen live: EB3783, a store that never subscribed
+    to orders/paid).  An hourly sweep asks Shopify about every order still on the
+    partial terms and runs the same balance flow for any that are now paid."""
+
+    def setUp(self):
+        frappe_stub.reset()
+        self.orders = {"1": {"id": 1, "name": "#1", "financial_status": "paid"},
+                       "2": {"id": 2, "name": "#2",
+                             "financial_status": "partially_paid"},
+                       "3": {"id": 3, "name": "#3", "financial_status": "paid"}}
+        self.candidates = ["1", "2", "3"]
+        patches = [
+            mock.patch.object(bp, "_partially_paid_order_ids",
+                              side_effect=lambda s: list(self.candidates)),
+            mock.patch.object(bp, "get_order",
+                              side_effect=lambda s, i: self.orders[str(i)]),
+            mock.patch.object(bp, "process_balance_payment",
+                              return_value={"status": "processed",
+                                            "sales_order": "SO-1",
+                                            "payment_entry": "PE-1",
+                                            "terms_changed": True,
+                                            "verification": None}),
+        ]
+        started = [p.start() for p in patches]
+        for p in patches:
+            self.addCleanup(p.stop)
+        self.cands, self.get_order, self.process = started
+
+    def test_only_orders_paid_in_shopify_are_processed(self):
+        r = bp.reconcile_store(_settings())
+        self.assertEqual(self.process.call_count, 2)
+        self.assertEqual([c.args[0]["id"] for c in self.process.call_args_list], [1, 3])
+        self.assertEqual(r["processed"], 2)
+        self.assertEqual(r["checked"], 3)
+
+    def test_recovered_payment_is_reported_in_error_log(self):
+        bp.reconcile_store(_settings())
+        titles = [t for _, t in frappe_stub.ERRORS]
+        self.assertIn("Shopify: Balance Payment Recovered by Reconciliation", titles)
+
+    def test_commits_after_each_order(self):
+        bp.reconcile_store(_settings())
+        self.assertGreaterEqual(len(frappe_stub.COMMITS), 2)
+
+    def test_shopify_api_error_on_one_order_does_not_stop_the_rest(self):
+        from shopify_integration.utils.shopify_api import ShopifyAPIError
+        real = self.get_order.side_effect
+        self.get_order.side_effect = (
+            lambda s, i: (_ for _ in ()).throw(ShopifyAPIError("down"))
+            if str(i) == "1" else real(s, i))
+        r = bp.reconcile_store(_settings())
+        self.assertEqual(r["errors"], 1)
+        self.assertEqual(self.process.call_count, 1)
+
+    def test_processing_failure_on_one_order_does_not_stop_the_rest(self):
+        self.process.side_effect = [RuntimeError("boom"), self.process.return_value]
+        r = bp.reconcile_store(_settings())
+        self.assertEqual(r["errors"], 1)
+        self.assertEqual(r["processed"], 1)
+        titles = [t for _, t in frappe_stub.ERRORS]
+        self.assertTrue(any("Reconciliation Failed" in t for t in titles))
+
+    def test_unmatched_transaction_is_flagged_once_per_day(self):
+        self.process.return_value = {
+            "status": "skipped",
+            "reason": "no successful Shopify transaction matches the balance of "
+                      "100.00 for SO-1; record this payment manually"}
+        self.candidates = ["1"]
+        bp.reconcile_store(_settings())
+        bp.reconcile_store(_settings())
+        flagged = [t for _, t in frappe_stub.ERRORS if "Needs Manual Entry" in t]
+        self.assertEqual(len(flagged), 1)
+
+    def test_ordinary_skips_are_not_noisy(self):
+        self.process.return_value = {"status": "skipped",
+                                     "reason": "nothing to do for SO-1"}
+        bp.reconcile_store(_settings())
+        self.assertEqual(frappe_stub.ERRORS, [])
+
+    def test_store_without_paid_template_or_pe_setting_is_not_touched(self):
+        for over in ({"payment_terms_paid": ""}, {"payment_terms_partial": ""},
+                     {"enable_payment_entry": 0}):
+            self.get_order.reset_mock()
+            r = bp.reconcile_store(_settings(**over))
+            self.assertEqual(r["checked"], 0)
+            self.get_order.assert_not_called()
+
+
+class PartiallyPaidOrderIds(unittest.TestCase):
+    def setUp(self):
+        frappe_stub.reset()
+
+    def test_query_is_scoped_to_store_template_and_recent_window(self):
+        with mock.patch.object(frappe.db, "sql", return_value=[("11",), ("12",)]) as q:
+            ids = bp._partially_paid_order_ids(_settings())
+        self.assertEqual(ids, ["11", "12"])
+        sql, params = q.call_args.args
+        self.assertIn("tabSales Order", sql)
+        self.assertIn("docstatus = 1", sql)
+        self.assertEqual(params["store"], "notdrones.myshopify.com")
+        self.assertEqual(params["template"], "Partial Terms")
+        # cutoff computed in Python (site tz), not with SQL NOW() (UTC on Frappe Cloud)
+        self.assertNotIn("NOW()", sql.upper())
+        self.assertIn("cutoff", params)
+
+
+class ReconcileAllStores(unittest.TestCase):
+    def setUp(self):
+        frappe_stub.reset()
+
+    def test_each_enabled_store_is_reconciled_and_one_failure_is_isolated(self):
+        docs = {"A": _settings(), "B": _settings()}
+        with mock.patch.object(frappe, "get_all", return_value=["A", "B"]), \
+             mock.patch.object(frappe, "get_doc",
+                               side_effect=lambda dt, n=None, **k: docs[n]), \
+             mock.patch.object(bp, "reconcile_store",
+                               side_effect=[RuntimeError("boom"),
+                                            {"checked": 0, "processed": 0,
+                                             "errors": 0}]) as rs:
+            bp.reconcile_partial_payments()
+        self.assertEqual(rs.call_count, 2)
+        self.assertTrue(any("Reconciliation" in t for _, t in frappe_stub.ERRORS))
+
+    def test_is_registered_as_an_hourly_job(self):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "hooks.py"), encoding="utf-8") as fh:
+            text = fh.read()
+        hourly = text.split('"hourly"')[1].split('"daily"')[0]
+        self.assertIn(
+            "shopify_integration.utils.balance_payment.reconcile_partial_payments",
+            hourly)

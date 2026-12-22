@@ -27,9 +27,18 @@ from shopify_integration.utils.payment_entry import (
     _get_amount_paid,
     create_payment_entry_from_shopify,
 )
-from shopify_integration.utils.shopify_api import get_order_transactions
+from shopify_integration.utils.shopify_api import (
+    ShopifyAPIError,
+    get_order,
+    get_order_transactions,
+)
 
 _PAISA = 0.01
+
+# How far back the reconciliation sweep looks, and how many orders it asks
+# Shopify about per store per run (one API call each; the rest wait for the next hour).
+RECONCILE_WINDOW_DAYS = 60
+RECONCILE_BATCH = 100
 
 
 def balance_due(order: dict, allocated: float) -> float:
@@ -209,12 +218,21 @@ def apply_paid_terms(so, settings) -> bool:
     is_invoice = doctype == "Sales Invoice"
     total = flt(so.get("rounded_total")) or flt(so.grand_total)
     base_total = flt(so.get("base_rounded_total")) or flt(so.get("base_grand_total"))
-    terms = get_payment_terms(
-        template,
-        posting_date=so.get("posting_date" if is_invoice else "transaction_date"),
-        grand_total=total,
-        base_grand_total=base_total,
-    )
+    # ERPNext v15's get_payment_terms() calls account_perm_check(), which reads
+    # frappe.session.user and ignores every permission flag — a webhook job runs as
+    # Guest, a Retry as whoever clicked.  Same swap as payment_entry.py and
+    # sales_invoice.py; restored in `finally` so nothing downstream inherits it.
+    _prev_user = frappe.session.user
+    try:
+        frappe.session.user = "Administrator"
+        terms = get_payment_terms(
+            template,
+            posting_date=so.get("posting_date" if is_invoice else "transaction_date"),
+            grand_total=total,
+            base_grand_total=base_total,
+        )
+    finally:
+        frappe.session.user = _prev_user
 
     frappe.db.delete("Payment Schedule", {"parent": so.name, "parenttype": doctype})
 
@@ -280,6 +298,112 @@ def run_balance_payment_job(log_name: str, order: dict, shop_domain: str):
         frappe.log_error(tb, f"Shopify: Balance Payment Failed — order {order_id}")
         update_log_status(log_name, order_id, "Failed", error=tb[-1500:])
         frappe.db.commit()  # nosemgrep: frappe-manual-commit — record the failure
+
+
+def reconcile_partial_payments():
+    """
+    Hourly scheduler entry point: the safety net for a missed webhook.
+
+    Shopify delivers orders/paid at most a few times and a store may never have
+    subscribed to it at all (Electrobotic hadn't: EB3783 was paid and ERPNext
+    never heard).  For every enabled store, ask Shopify about each Sales Order
+    still on the partial terms and run the normal balance flow for any that are
+    now paid.  process_balance_payment is idempotent, so overlapping with a
+    webhook that did arrive is harmless.
+    """
+    stores = frappe.get_all("Shopify Settings", filters={"enable_sync": 1}, pluck="name")
+    for store_name in stores:
+        try:
+            reconcile_store(frappe.get_doc("Shopify Settings", store_name))
+        except Exception:
+            frappe.log_error(
+                frappe.get_traceback(),
+                f"Shopify: Balance Reconciliation Error for store {store_name}",
+            )
+
+
+def reconcile_store(settings) -> dict:
+    """One store's sweep.  :return: {"checked", "processed", "errors"}"""
+    result = {"checked": 0, "processed": 0, "errors": 0}
+    if not (settings.get("enable_payment_entry")
+            and settings.get("payment_terms_paid")
+            and settings.get("payment_terms_partial")):
+        return result
+
+    for order_id in _partially_paid_order_ids(settings):
+        result["checked"] += 1
+        try:
+            order = get_order(settings, order_id)
+            if (order.get("financial_status") or "").lower() != "paid":
+                continue
+            outcome = process_balance_payment(order, settings)
+            if outcome["status"] == "processed":
+                result["processed"] += 1
+                frappe.log_error(
+                    f"{order.get('name')}: Shopify shows the order paid but no "
+                    f"orders/paid webhook was handled.\nSales Order "
+                    f"{outcome['sales_order']}, Payment Entry "
+                    f"{outcome['payment_entry'] or '-'}, terms changed: "
+                    f"{outcome['terms_changed']}, "
+                    f"{describe_verification(outcome.get('verification'))}",
+                    "Shopify: Balance Payment Recovered by Reconciliation",
+                )
+            elif "record this payment manually" in outcome.get("reason", ""):
+                _flag_manual_entry(order, outcome["reason"])
+            frappe.db.commit()  # nosemgrep: frappe-manual-commit — scheduler job; one order's PE must persist before the next
+        except Exception:
+            result["errors"] += 1
+            frappe.db.rollback()
+            frappe.log_error(
+                frappe.get_traceback(),
+                f"Shopify: Balance Reconciliation Failed — order {order_id}",
+            )
+    return result
+
+
+def _flag_manual_entry(order: dict, reason: str):
+    """
+    Money Shopify says arrived but that cannot be attributed to a gateway needs a
+    person.  Raised once per order per day so the hourly sweep does not repeat it.
+    """
+    key = f"shopify_balance_manual_{order.get('id')}"
+    if frappe.cache().get_value(key):
+        return
+    frappe.cache().set_value(key, 1, expires_in_sec=24 * 3600)
+    frappe.log_error(
+        f"{order.get('name')}: {reason}",
+        "Shopify: Balance Payment Needs Manual Entry",
+    )
+
+
+def _partially_paid_order_ids(settings) -> list:
+    """
+    Shopify order ids of submitted Sales Orders still on this store's partial
+    terms, newest first.  The cutoff is computed in Python (site timezone):
+    MariaDB's NOW() is UTC on Frappe Cloud and would skew the window.
+    """
+    from frappe.utils import add_to_date, now_datetime
+
+    rows = frappe.db.sql(
+        """
+        SELECT shopify_order_id
+        FROM `tabSales Order`
+        WHERE docstatus = 1
+          AND shopify_store = %(store)s
+          AND IFNULL(shopify_order_id, '') != ''
+          AND payment_terms_template = %(template)s
+          AND creation >= %(cutoff)s
+        ORDER BY creation DESC
+        LIMIT %(batch)s
+        """,
+        {
+            "store": settings.get("shop_domain"),
+            "template": settings.get("payment_terms_partial"),
+            "cutoff": add_to_date(now_datetime(), days=-RECONCILE_WINDOW_DAYS),
+            "batch": RECONCILE_BATCH,
+        },
+    )
+    return [str(r[0]) for r in rows]
 
 
 def describe_verification(verification) -> str:
